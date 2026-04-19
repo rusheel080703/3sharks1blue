@@ -3,6 +3,7 @@
 
 # Local only
 SETUP.md
+BUILD_LOG.md
 
 # Python
 __pycache__/
