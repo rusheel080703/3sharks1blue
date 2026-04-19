@@ -98,3 +98,31 @@ class InfraStack(Stack):
             s3.EventType.OBJECT_CREATED,
             s3n.LambdaDestination(fn_normalize),
         )
+
+        # ── Lambda: trigger_inference (CCE mooring S3-triggered) ──────────────
+        # Fires when new CCE data lands; calls SageMaker endpoint; writes alerts.
+        # ENDPOINT_NAME is set after the SageMaker stack deploys.
+        fn_trigger = _python_fn(self, "TriggerInference", "trigger_inference",
+            env={
+                "ENDPOINT_NAME": "3sharks1blue-inference",
+                "FEATURES_BUCKET_NAME": self.features.bucket_name,
+                "PROCESSED_BUCKET_NAME": self.processed.bucket_name,
+            },
+            timeout=120,
+        )
+        self.raw.grant_read(fn_trigger)
+        self.features.grant_read(fn_trigger)
+        self.processed.grant_put(fn_trigger)
+        # Grant SageMaker invoke permission
+        from aws_cdk import aws_iam as iam
+        fn_trigger.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["sagemaker:InvokeEndpoint"],
+                resources=["*"],
+            )
+        )
+        self.raw.add_event_notification(
+            s3.EventType.OBJECT_CREATED,
+            s3n.LambdaDestination(fn_trigger),
+            s3.NotificationKeyFilter(prefix="cce-moorings/"),
+        )

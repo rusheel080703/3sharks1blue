@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
+import os
 import aws_cdk as cdk
 from stacks.infra_stack import InfraStack
 from stacks.glue_stack import GlueStack
+from stacks.sagemaker_stack import SageMakerStack
 
 app = cdk.App()
 
@@ -16,5 +18,17 @@ glue = GlueStack(
     env=env,
 )
 glue.add_dependency(infra)
+
+# Deploy SageMaker stack only when MODEL_S3_URI is set
+# (requires a trained model artifact to exist in S3 first)
+model_s3_uri = os.environ.get("MODEL_S3_URI")
+if model_s3_uri:
+    sm = SageMakerStack(
+        app, "Sharks1blue-SageMaker",
+        features_bucket=infra.features,
+        model_s3_uri=model_s3_uri,
+        env=env,
+    )
+    sm.add_dependency(infra)
 
 app.synth()
