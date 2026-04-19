@@ -1,4 +1,4 @@
-# 3sharks1blue: The Autonomous Ocean Oracle
+# 3sharks1blue
 
 Hackathon project. AI-powered ocean monitoring and prediction system.
 
