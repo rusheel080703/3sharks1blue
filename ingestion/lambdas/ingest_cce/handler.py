@@ -1,69 +1,91 @@
 """
-CCE Moorings ingestion — OceanSITES THREDDS (NOAA NCEI) → S3 raw.
+CCE / California Current Ecosystem ingestion — Argo GDAC ERDDAP → S3 raw.
 
 Trigger: EventBridge every 6 hours.
-Fetches the latest NetCDF files for CCE1 and CCE2 moorings from the
-OceanSITES data server and stores them in s3://3sharks1blue-raw/cce-moorings/.
+Fetches Argo float profiles (including dissolved oxygen) from the California
+Current + Gulf of Mexico region (18–50°N, 130–80°W) over the last 6 hours.
+
+Source: https://erddap.ifremer.fr/erddap/tabledap/ArgoFloats
+Variables: time, latitude, longitude, pres, temp, psal, doxy, chla, nitrate
+
+Note: Previously attempted OceanSITES CCE mooring THREDDS (dods.ndbc.noaa.gov),
+which returned 404. Using IFREMER Argo GDAC ERDDAP as the CCE data source.
 """
+import json
 import os
 import boto3
 import requests
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-# OceanSITES THREDDS catalog for CCE moorings
-THREDDS_BASE = "https://dods.ndbc.noaa.gov/oceansites/DATA"
-MOORING_IDS = ["CCE1", "CCE2"]
+ERDDAP_BASE = "https://erddap.ifremer.fr/erddap/tabledap/ArgoFloats.json"
 RAW_BUCKET = os.environ["RAW_BUCKET_NAME"]
+
+# CCE + Gulf of Mexico domain
+LAT_MIN, LAT_MAX = 18.0, 50.0
+LON_MIN, LON_MAX = -130.0, -80.0
+
+FIELDS = "time,latitude,longitude,pres,temp,psal,doxy,chla,nitrate"
 
 s3 = boto3.client("s3")
 
 
-def _catalog_url(mooring_id: str) -> str:
-    return f"{THREDDS_BASE}/{mooring_id}/"
-
-
-def _latest_netcdf_url(mooring_id: str) -> str | None:
-    """Parse the THREDDS directory listing to find the most recent NetCDF file."""
-    catalog = _catalog_url(mooring_id)
-    resp = requests.get(catalog, timeout=15)
-    if resp.status_code != 200:
-        return None
-    # Find .nc file links in the HTML listing
-    lines = resp.text.splitlines()
-    nc_files = [l for l in lines if ".nc" in l and "href" in l]
-    if not nc_files:
-        return None
-    # Take the last (most recent) file
-    last = nc_files[-1]
-    fname = last.split('href="')[1].split('"')[0]
-    return f"{catalog}{fname}"
-
-
 def handler(event, context):
-    stored = []
-    today = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    until = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    for mooring_id in MOORING_IDS:
-        try:
-            url = _latest_netcdf_url(mooring_id)
-            if not url:
-                print(f"No NetCDF found for {mooring_id}")
-                continue
+    # ERDDAP URL-encoded constraints
+    url = (
+        f"{ERDDAP_BASE}?{FIELDS}"
+        f"&latitude%3E={LAT_MIN}&latitude%3C={LAT_MAX}"
+        f"&longitude%3E={LON_MIN}&longitude%3C={LON_MAX}"
+        f"&time%3E={since}&time%3C={until}"
+    )
 
-            resp = requests.get(url, timeout=120, stream=True)
-            resp.raise_for_status()
+    try:
+        resp = requests.get(url, timeout=120)
+        resp.raise_for_status()
+        data = resp.json()
+        rows = data["table"]["rows"]
 
-            fname = url.split("/")[-1]
-            key = f"cce-moorings/{today.strftime('%Y/%m/%d')}/{mooring_id}_{fname}"
-            s3.put_object(
-                Bucket=RAW_BUCKET,
-                Key=key,
-                Body=resp.content,
-                ContentType="application/x-netcdf",
-            )
-            print(f"Stored {mooring_id} → s3://{RAW_BUCKET}/{key}")
-            stored.append(key)
-        except Exception as e:
-            print(f"Failed to ingest CCE {mooring_id}: {e}")
+        if not rows:
+            print(f"No Argo profiles in CCE region since {since}.")
+            return {"statusCode": 200, "records": 0}
 
-    return {"statusCode": 200, "stored": stored}
+        col_names = data["table"]["columnNames"]
+        records = []
+        for row in rows:
+            r = dict(zip(col_names, row))
+            records.append({
+                "source": "cce",
+                "timestamp": r.get("time"),
+                "location": {
+                    "lat": r.get("latitude"),
+                    "lon": r.get("longitude"),
+                    "depth_m": r.get("pres"),  # pressure ≈ depth in dbar
+                },
+                "measurements": {
+                    "temperature_c": r.get("temp"),
+                    "salinity_psu": r.get("psal"),
+                    "dissolved_oxygen_umol_kg": r.get("doxy"),
+                    "chlorophyll_ug_l": r.get("chla"),
+                    "nitrate_umol_kg": r.get("nitrate"),
+                },
+                "quality_flags": {},
+                "metadata": {"platform": "argo_float", "region": "cce"},
+            })
+
+        key = f"cce-moorings/{now.strftime('%Y/%m/%d')}/cce_{now.strftime('%Y%m%dT%H%M%S')}.jsonl"
+        body = "\n".join(json.dumps(r) for r in records)
+        s3.put_object(
+            Bucket=RAW_BUCKET,
+            Key=key,
+            Body=body.encode(),
+            ContentType="application/x-ndjson",
+        )
+        print(f"Stored {len(records)} CCE/Argo records → s3://{RAW_BUCKET}/{key}")
+        return {"statusCode": 200, "records": len(records), "s3_key": key}
+
+    except Exception as e:
+        print(f"Failed to ingest CCE data: {e}")
+        return {"statusCode": 500, "error": str(e)}

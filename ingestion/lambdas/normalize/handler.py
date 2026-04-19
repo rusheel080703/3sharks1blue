@@ -14,7 +14,9 @@ from datetime import datetime, timezone
 import boto3
 
 PROCESSED_BUCKET = os.environ["PROCESSED_BUCKET_NAME"]
+TRIGGER_FUNCTION = os.environ.get("TRIGGER_INFERENCE_FUNCTION_NAME")
 s3 = boto3.client("s3")
+lambda_client = boto3.client("lambda")
 
 
 # ── Source-specific parsers ────────────────────────────────────────────────────
@@ -38,25 +40,25 @@ def _parse_argo(raw: bytes, key: str) -> list[dict]:
 
 
 def _parse_calcofi(raw: bytes, key: str) -> list[dict]:
-    """Raw is JSON from calcofi.io API."""
+    """Raw is JSON list from NOAA CoastWatch ERDDAP (siocalcofiHydroBottle)."""
     data = json.loads(raw)
     rows = data if isinstance(data, list) else data.get("data", [])
     records = []
     for r in rows:
         records.append({
             "source": "calcofi",
-            "timestamp": r.get("date") or r.get("Date"),
+            "timestamp": r.get("time") or r.get("date") or r.get("Date"),
             "location": {
-                "lat": r.get("lat_dec") or r.get("Lat_Dec"),
-                "lon": r.get("lon_dec") or r.get("Lon_Dec"),
-                "depth_m": r.get("depth_m") or r.get("Depthm"),
+                "lat": r.get("latitude") or r.get("lat_dec") or r.get("Lat_Dec"),
+                "lon": r.get("longitude") or r.get("lon_dec") or r.get("Lon_Dec"),
+                "depth_m": r.get("depthm") or r.get("depth_m") or r.get("Depthm"),
             },
             "measurements": {
-                "temperature_c": r.get("t_deg_c") or r.get("T_degC"),
+                "temperature_c": r.get("t_degc") or r.get("t_deg_c") or r.get("T_degC"),
                 "salinity_psu": r.get("salinity") or r.get("Salnty"),
-                "dissolved_oxygen_umol_kg": r.get("o2") or r.get("O2ml_L"),
-                "chlorophyll_ug_l": r.get("chlorophyll"),
-                "ph": r.get("ph") or r.get("pH1"),
+                "dissolved_oxygen_umol_kg": r.get("o2ml_l") or r.get("o2") or r.get("O2ml_L"),
+                "chlorophyll_ug_l": r.get("chlora") or r.get("chlorophyll"),
+                "ph": r.get("ph1") or r.get("ph") or r.get("pH1"),
             },
             "quality_flags": {},
             "metadata": {"raw_key": key},
@@ -65,15 +67,17 @@ def _parse_calcofi(raw: bytes, key: str) -> list[dict]:
 
 
 def _parse_hycom(raw: bytes, key: str) -> list[dict]:
-    """Raw is NetCDF — read with netCDF4 and flatten grid to point records."""
+    """Raw is NetCDF from nesdisSSH1day — flatten SLA grid to point records."""
     import netCDF4 as nc
     import numpy as np
 
     ds = nc.Dataset("in-memory", memory=raw)
     times = nc.num2date(ds.variables["time"][:], ds.variables["time"].units)
-    lats = ds.variables["lat"][:]
-    lons = ds.variables["lon"][:]
-    ssh = ds.variables["surf_el"][:]  # shape: (time, lat, lon)
+    lats = ds.variables["latitude"][:]
+    lons = ds.variables["longitude"][:]
+    # Use sla (sea level anomaly); ugos/vgos may also be present
+    ssh_var = "sla" if "sla" in ds.variables else "surf_el"
+    ssh = ds.variables[ssh_var][:]  # shape: (time, lat, lon)
 
     records = []
     for ti, t in enumerate(times):
@@ -86,7 +90,7 @@ def _parse_hycom(raw: bytes, key: str) -> list[dict]:
                     "source": "hycom",
                     "timestamp": t.isoformat(),
                     "location": {"lat": float(lat), "lon": float(lon), "depth_m": 0.0},
-                    "measurements": {"ssh_m": val},
+                    "measurements": {"sla_m": val},
                     "quality_flags": {},
                     "metadata": {"raw_key": key},
                 })
@@ -113,39 +117,14 @@ def _parse_spray(raw: bytes, key: str) -> list[dict]:
 
 
 def _parse_cce(raw: bytes, key: str) -> list[dict]:
-    """Raw is NetCDF from OceanSITES — extract available variables."""
-    import netCDF4 as nc
-    import numpy as np
-
-    ds = nc.Dataset("in-memory", memory=raw)
-    times = nc.num2date(ds.variables["TIME"][:], ds.variables["TIME"].units)
-    lat = float(ds.variables["LATITUDE"][0]) if "LATITUDE" in ds.variables else None
-    lon = float(ds.variables["LONGITUDE"][0]) if "LONGITUDE" in ds.variables else None
-
-    def _get(name):
-        return ds.variables[name][:] if name in ds.variables else None
-
-    temp = _get("TEMP")
-    psal = _get("PSAL")
-    doxy = _get("DOXY")
-    ph   = _get("PHPH")
-
+    """Raw is JSONL from IFREMER Argo GDAC (California Current region floats)."""
     records = []
-    for i, t in enumerate(times):
-        records.append({
-            "source": "cce",
-            "timestamp": t.isoformat(),
-            "location": {"lat": lat, "lon": lon, "depth_m": None},
-            "measurements": {
-                "temperature_c": float(temp[i]) if temp is not None and not np.ma.is_masked(temp[i]) else None,
-                "salinity_psu": float(psal[i]) if psal is not None and not np.ma.is_masked(psal[i]) else None,
-                "dissolved_oxygen_umol_kg": float(doxy[i]) if doxy is not None and not np.ma.is_masked(doxy[i]) else None,
-                "ph": float(ph[i]) if ph is not None and not np.ma.is_masked(ph[i]) else None,
-            },
-            "quality_flags": {},
-            "metadata": {"raw_key": key},
-        })
-    ds.close()
+    for line in raw.decode().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        r = json.loads(line)
+        records.append(r)  # already in normalized schema from ingest_cce
     return records
 
 
@@ -203,5 +182,17 @@ def handler(event, context):
             ContentType="application/x-ndjson",
         )
         print(f"Normalized {len(records)} records → s3://{PROCESSED_BUCKET}/{out_key}")
+
+        # For CCE mooring files: invoke trigger_inference Lambda asynchronously
+        if prefix == "cce-moorings" and TRIGGER_FUNCTION:
+            try:
+                lambda_client.invoke(
+                    FunctionName=TRIGGER_FUNCTION,
+                    InvocationType="Event",   # async, fire-and-forget
+                    Payload=json.dumps(event).encode(),
+                )
+                print(f"Invoked {TRIGGER_FUNCTION} for CCE file {key}")
+            except Exception as e:
+                print(f"Failed to invoke trigger_inference: {e}")
 
     return {"statusCode": 200}

@@ -74,62 +74,16 @@ def _s3_read_json(bucket: str, key: str) -> dict | list:
 
 def _load_graph_for_date(target_date: date) -> Optional[dict]:
     """
-    Load a graph .pt and convert to GeoJSON FeatureCollection for the map.
-    Returns None if no graph exists for this date.
+    Load pre-computed GeoJSON predictions from S3.
+    GeoJSON files are written by ml/precompute_predictions.py after training.
+    Returns None if no predictions exist for this date.
     """
+    key = (f"geojson/year={target_date.year}/month={target_date.month}/"
+           f"day={target_date.day}/predictions.json")
     try:
-        import torch
-        key = (f"graphs/year={target_date.year}/month={target_date.month}/"
-               f"day={target_date.day}/graph_{target_date}.pt")
         resp = s3.get_object(Bucket=FEATURES_BUCKET, Key=key)
-        graph = torch.load(io.BytesIO(resp["Body"].read()), weights_only=False)
-
-        features = []
-        n = graph.num_nodes
-        x = graph.x.tolist() if graph.x is not None else [[0] * 6] * n
-        pos = graph.pos.tolist() if graph.pos is not None else [[0, 0]] * n
-        y = graph.y.squeeze(1).tolist() if (graph.y is not None) else [None] * n
-        sources = graph.sources if hasattr(graph, "sources") else ["unknown"] * n
-
-        for i in range(n):
-            lat, lon = pos[i][0], pos[i][1]
-            feats = x[i]
-            do_pred = y[i]
-            is_hypoxic = (do_pred is not None and do_pred < 62.5)
-            features.append({
-                "type": "Feature",
-                "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                "properties": {
-                    "node_id": i,
-                    "source": sources[i] if i < len(sources) else "unknown",
-                    "temperature_c": feats[0],
-                    "salinity_psu": feats[1],
-                    "dissolved_oxygen_umol_kg": feats[2],
-                    "pressure_dbar": feats[3],
-                    "chlorophyll_ug_l": feats[4],
-                    "ph": feats[5],
-                    "predicted_do_umol": do_pred,
-                    "predicted_do_mgl": round(do_pred * 0.032, 3) if do_pred else None,
-                    "is_hypoxic": is_hypoxic,
-                    "risk_level": (
-                        "HIGH" if (do_pred and do_pred < 31.25) else
-                        "MEDIUM" if (do_pred and do_pred < 62.5) else
-                        "LOW"
-                    ),
-                },
-            })
-
-        return {
-            "type": "FeatureCollection",
-            "features": features,
-            "metadata": {
-                "date": str(target_date),
-                "node_count": n,
-                "hypoxic_count": sum(1 for f in features if f["properties"]["is_hypoxic"]),
-                "model_version": getattr(graph, "date", str(target_date)),
-            },
-        }
-    except Exception as e:
+        return json.loads(resp["Body"].read())
+    except Exception:
         return None
 
 
@@ -362,15 +316,12 @@ def simulate(req: SimulateRequest):
     }
     snapshots = [single_node_snap] * 7
 
-    # Try to replace with real historical graphs where available
+    # Back-fill with real historical nodes where GeoJSON is available
     for i in range(6, -1, -1):
         d = target_date - timedelta(days=i)
         real = _load_graph_for_date(d)
         if real and real.get("features"):
-            # Convert GeoJSON back to snapshot format
-            n = len(real["features"])
-            x_rows = []
-            pos_rows = []
+            x_rows, pos_rows = [], []
             for f in real["features"]:
                 p = f["properties"]
                 x_rows.append([
@@ -382,12 +333,10 @@ def simulate(req: SimulateRequest):
                     p.get("ph") or 0,
                 ])
                 coords = f["geometry"]["coordinates"]
-                pos_rows.append([coords[1], coords[0]])  # lat, lon
+                pos_rows.append([coords[1], coords[0]])
             snapshots[6 - i] = {
-                "x": x_rows,
-                "edge_index": [[], []],
-                "edge_attr": [],
-                "pos": pos_rows,
+                "x": x_rows, "edge_index": [[], []],
+                "edge_attr": [], "pos": pos_rows,
             }
 
     # Call SageMaker

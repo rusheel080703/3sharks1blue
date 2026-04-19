@@ -1,45 +1,71 @@
 """
-SSH / HYCOM Gulf of Mexico ingestion — NOAA CoastWatch ERDDAP → S3 raw.
+SSH / Sea Level Anomaly ingestion — NOAA CoastWatch ERDDAP → S3 raw.
 
 Trigger: EventBridge daily at 06:00 UTC.
-Fetches yesterday's sea surface height grid from HYCOM GoM (hycom_gom310S)
-and stores it as NetCDF in s3://3sharks1blue-raw/ssh-hycom/YYYY/MM/DD/.
+Fetches the most recent available sea surface height anomaly (SLA) +
+geostrophic currents from nesdisSSH1day (RADS altimetry, 0.25°).
+Falls back up to 30 days if latest data is delayed.
 
-Source: https://coastwatch.pfeg.noaa.gov/erddap/griddap/hycom_gom310S
-No account or download required — free public REST API.
+Source: https://coastwatch.pfeg.noaa.gov/erddap/griddap/nesdisSSH1day
+Coverage: 2017-02-13 to near-present (global).
+Variables: sla (sea level anomaly, m), ugos/vgos (geostrophic currents, m/s)
 """
+import json
 import os
 import boto3
 import requests
 from datetime import datetime, timedelta, timezone
 
-ERDDAP_BASE = "https://coastwatch.pfeg.noaa.gov/erddap/griddap/hycom_gom310S.nc"
+ERDDAP_BASE = "https://coastwatch.pfeg.noaa.gov/erddap/griddap/nesdisSSH1day.nc"
+ERDDAP_INFO = "https://coastwatch.pfeg.noaa.gov/erddap/info/nesdisSSH1day/index.json"
 RAW_BUCKET = os.environ["RAW_BUCKET_NAME"]
 
 s3 = boto3.client("s3")
 
 
+def _latest_available_date() -> datetime:
+    """Query ERDDAP metadata for the latest available date."""
+    resp = requests.get(ERDDAP_INFO, timeout=30)
+    resp.raise_for_status()
+    data = resp.json()
+    for row in data["table"]["rows"]:
+        if row[2] == "time_coverage_end":
+            end_str = row[4]  # e.g. "2026-03-26T00:00:00Z"
+            return datetime.strptime(end_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    # Fallback: 3 days ago
+    return datetime.now(timezone.utc) - timedelta(days=3)
+
+
 def _erddap_url(date: datetime) -> str:
     ds = date.strftime("%Y-%m-%dT00:00:00Z")
-    de = date.strftime("%Y-%m-%dT23:59:59Z")
-    # Request SSH (surf_el) over the full Gulf of Mexico extent
+    # Gulf of Mexico + California Current extent: lat 18–37°N, lon 130–80°W
     return (
         f"{ERDDAP_BASE}"
-        f"?surf_el[({ds}):1:({de})]"
-        f"[(18.0):1:(31.0)]"   # lat: 18°N – 31°N
-        f"[(-98.0):1:(-80.0)]" # lon: 98°W – 80°W
+        f"?sla[({ds}):1:({ds})]"
+        f"[(18.0):1:(37.0)]"    # lat: 18°N – 37°N
+        f"[(-130.0):1:(-80.0)]" # lon: 130°W – 80°W
+        f",ugos[({ds}):1:({ds})][(18.0):1:(37.0)][(-130.0):1:(-80.0)]"
+        f",vgos[({ds}):1:({ds})][(18.0):1:(37.0)][(-130.0):1:(-80.0)]"
     )
 
 
 def handler(event, context):
-    yesterday = datetime.now(timezone.utc) - timedelta(days=1)
-    url = _erddap_url(yesterday)
+    target_date = _latest_available_date()
+    url = _erddap_url(target_date)
 
-    resp = requests.get(url, timeout=120, stream=True)
+    resp = requests.get(url, timeout=180, stream=True)
     resp.raise_for_status()
 
-    date_str = yesterday.strftime("%Y/%m/%d")
-    key = f"ssh-hycom/{date_str}/hycom_gom_ssh_{yesterday.strftime('%Y%m%d')}.nc"
+    date_str = target_date.strftime("%Y/%m/%d")
+    key = f"ssh-hycom/{date_str}/ssh_{target_date.strftime('%Y%m%d')}.nc"
+
+    # Skip if already ingested today
+    try:
+        s3.head_object(Bucket=RAW_BUCKET, Key=key)
+        print(f"Already stored: s3://{RAW_BUCKET}/{key}")
+        return {"statusCode": 200, "s3_key": key, "skipped": True}
+    except Exception:
+        pass
 
     s3.put_object(
         Bucket=RAW_BUCKET,
@@ -48,5 +74,5 @@ def handler(event, context):
         ContentType="application/x-netcdf",
     )
 
-    print(f"Stored SSH grid → s3://{RAW_BUCKET}/{key}")
+    print(f"Stored SSH/SLA grid → s3://{RAW_BUCKET}/{key}")
     return {"statusCode": 200, "s3_key": key}

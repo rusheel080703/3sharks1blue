@@ -1,10 +1,8 @@
 """
 Dashboard API CDK Stack.
 
-Deploys the FastAPI backend as an AWS Lambda Function with a
-public Function URL (no API Gateway needed — cheaper, lower latency).
-
-Frontend is served statically from S3 + CloudFront (or locally via npm start).
+Deploys the FastAPI backend as AWS Lambda + API Gateway HTTP API (v2).
+API Gateway uses a Lambda proxy integration — all routes go to the FastAPI app.
 """
 from pathlib import Path
 from aws_cdk import (
@@ -13,6 +11,8 @@ from aws_cdk import (
     CfnOutput,
     aws_lambda as _lambda,
     aws_iam as iam,
+    aws_apigatewayv2 as apigwv2,
+    aws_apigatewayv2_integrations as integrations,
 )
 from constructs import Construct
 
@@ -46,11 +46,8 @@ class DashboardStack(Stack):
             },
         )
 
-        # S3 access
         features_bucket.grant_read(fn)
         processed_bucket.grant_read(fn)
-
-        # SageMaker invoke
         fn.add_to_role_policy(
             iam.PolicyStatement(
                 actions=["sagemaker:InvokeEndpoint"],
@@ -58,16 +55,34 @@ class DashboardStack(Stack):
             )
         )
 
-        # Public Function URL (CORS open for hackathon)
-        fn_url = fn.add_function_url(
-            auth_type=_lambda.FunctionUrlAuthType.NONE,
-            cors=_lambda.FunctionUrlCorsOptions(
-                allowed_origins=["*"],
-                allowed_methods=[_lambda.HttpMethod.ALL],
-                allowed_headers=["*"],
+        # ── API Gateway HTTP API (v2) with Lambda proxy ───────────────────────
+        http_api = apigwv2.HttpApi(
+            self, "HttpApi",
+            api_name="3sharks1blue-api",
+            cors_preflight=apigwv2.CorsPreflightOptions(
+                allow_origins=["*"],
+                allow_methods=[apigwv2.CorsHttpMethod.ANY],
+                allow_headers=["*"],
             ),
         )
 
-        CfnOutput(self, "APIUrl", value=fn_url.url, description="Dashboard API URL")
-        self.api_url = fn_url.url
+        lambda_integration = integrations.HttpLambdaIntegration(
+            "LambdaIntegration", fn
+        )
+
+        # Catch-all route: forward every path+method to FastAPI
+        http_api.add_routes(
+            path="/{proxy+}",
+            methods=[apigwv2.HttpMethod.ANY],
+            integration=lambda_integration,
+        )
+        # Also handle root path
+        http_api.add_routes(
+            path="/",
+            methods=[apigwv2.HttpMethod.ANY],
+            integration=lambda_integration,
+        )
+
+        CfnOutput(self, "APIUrl", value=http_api.url, description="Dashboard API URL")
+        self.api_url = http_api.url
         self.fn = fn

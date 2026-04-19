@@ -89,19 +89,10 @@ class InfraStack(Stack):
             schedule=events.Schedule.rate(Duration.hours(6)),
         ).add_target(targets.LambdaFunction(fn_cce))
 
-        # ── Lambda: normalize (S3-triggered) ─────────────────────────────────
-        fn_normalize = _python_fn(self, "Normalize", "normalize",
-            env={"PROCESSED_BUCKET_NAME": self.processed.bucket_name}, timeout=300)
-        self.raw.grant_read(fn_normalize)
-        self.processed.grant_put(fn_normalize)
-        self.raw.add_event_notification(
-            s3.EventType.OBJECT_CREATED,
-            s3n.LambdaDestination(fn_normalize),
-        )
-
-        # ── Lambda: trigger_inference (CCE mooring S3-triggered) ──────────────
-        # Fires when new CCE data lands; calls SageMaker endpoint; writes alerts.
-        # ENDPOINT_NAME is set after the SageMaker stack deploys.
+        # ── Lambda: trigger_inference (invoked by normalize, not S3 directly) ──
+        # S3 can't have two overlapping OBJECT_CREATED rules on the same bucket,
+        # so normalize invokes trigger_inference via Lambda.invoke() for CCE files.
+        from aws_cdk import aws_iam as iam
         fn_trigger = _python_fn(self, "TriggerInference", "trigger_inference",
             env={
                 "ENDPOINT_NAME": "3sharks1blue-inference",
@@ -113,16 +104,26 @@ class InfraStack(Stack):
         self.raw.grant_read(fn_trigger)
         self.features.grant_read(fn_trigger)
         self.processed.grant_put(fn_trigger)
-        # Grant SageMaker invoke permission
-        from aws_cdk import aws_iam as iam
         fn_trigger.add_to_role_policy(
             iam.PolicyStatement(
                 actions=["sagemaker:InvokeEndpoint"],
                 resources=["*"],
             )
         )
+
+        # ── Lambda: normalize (S3-triggered, invokes trigger for CCE files) ───
+        fn_normalize = _python_fn(self, "Normalize", "normalize",
+            env={
+                "PROCESSED_BUCKET_NAME": self.processed.bucket_name,
+                "TRIGGER_INFERENCE_FUNCTION_NAME": fn_trigger.function_name,
+            },
+            timeout=300,
+        )
+        self.raw.grant_read(fn_normalize)
+        self.processed.grant_put(fn_normalize)
+        # Allow normalize to invoke trigger_inference
+        fn_trigger.grant_invoke(fn_normalize)
         self.raw.add_event_notification(
             s3.EventType.OBJECT_CREATED,
-            s3n.LambdaDestination(fn_trigger),
-            s3.NotificationKeyFilter(prefix="cce-moorings/"),
+            s3n.LambdaDestination(fn_normalize),
         )
