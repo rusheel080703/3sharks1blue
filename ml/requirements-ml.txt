@@ -1,3 +1,7 @@
+# Impulse MLE Agent SDK (install separately if available at hackathon)
+# pip install impulse-mle
+# impulse-mle>=1.0.0
+
 torch>=2.2.0
 torch_geometric>=2.5.0
 torchvision>=0.17.0
