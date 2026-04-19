@@ -4,6 +4,7 @@ import aws_cdk as cdk
 from stacks.infra_stack import InfraStack
 from stacks.glue_stack import GlueStack
 from stacks.sagemaker_stack import SageMakerStack
+from stacks.dashboard_stack import DashboardStack
 
 app = cdk.App()
 
@@ -30,5 +31,13 @@ if model_s3_uri:
         env=env,
     )
     sm.add_dependency(infra)
+
+dashboard = DashboardStack(
+    app, "Sharks1blue-Dashboard",
+    features_bucket=infra.features,
+    processed_bucket=infra.processed,
+    env=env,
+)
+dashboard.add_dependency(infra)
 
 app.synth()
