@@ -82,8 +82,13 @@ def build_graph(nodes_df: pd.DataFrame, currents_df: pd.DataFrame, target_date: 
     nodes_df must have: lat, lon, and at least some of NODE_FEATURE_COLS.
     currents_df must have: lat, lon, u_ms, v_ms.
     """
+    # ── Subsample nodes for tractable graph size ──────────────────────────────
+    MAX_NODES = int(os.environ.get("BUILD_GRAPH_MAX_NODES", "1000"))
+    if len(nodes_df) > MAX_NODES:
+        nodes_df = nodes_df.sample(n=MAX_NODES, random_state=42).reset_index(drop=True)
+    else:
+        nodes_df = nodes_df.reset_index(drop=True)
     n = len(nodes_df)
-    nodes_df = nodes_df.reset_index(drop=True)
 
     # ── Node features ─────────────────────────────────────────────────────────
     feat = np.zeros((n, len(NODE_FEATURE_COLS)), dtype=np.float32)
@@ -92,62 +97,61 @@ def build_graph(nodes_df: pd.DataFrame, currents_df: pd.DataFrame, target_date: 
             vals = nodes_df[col].values
             feat[:, j] = np.where(np.isnan(vals.astype(float)), 0.0, vals.astype(float))
 
-    # ── Attach current vectors to each node ───────────────────────────────────
+    # ── Attach current vectors to each node (vectorised nearest-grid lookup) ──
     node_u = np.zeros(n, dtype=np.float64)
     node_v = np.zeros(n, dtype=np.float64)
     if not currents_df.empty:
-        for i in range(n):
-            node_u[i], node_v[i] = _nearest_current(
-                nodes_df.iloc[i]["lat"], nodes_df.iloc[i]["lon"], currents_df
-            )
+        c_lats = currents_df["lat"].values
+        c_lons = currents_df["lon"].values
+        c_u    = currents_df["u_ms"].fillna(0).values if "u_ms" in currents_df.columns else np.zeros(len(currents_df))
+        c_v    = currents_df["v_ms"].fillna(0).values if "v_ms" in currents_df.columns else np.zeros(len(currents_df))
+        # Batch nearest-neighbour: (n_nodes, n_grid) distance matrix, take argmin per row
+        n_lats = nodes_df["lat"].values[:, np.newaxis]   # (n, 1)
+        n_lons = nodes_df["lon"].values[:, np.newaxis]
+        dist_nc = _haversine_km(n_lats, n_lons, c_lats[np.newaxis, :], c_lons[np.newaxis, :])
+        nearest = np.argmin(dist_nc, axis=1)             # (n,)
+        node_u = c_u[nearest]
+        node_v = c_v[nearest]
 
-    # ── Edge construction ──────────────────────────────────────────────────────
+    # ── Edge construction (fully vectorised) ──────────────────────────────────
     lats = nodes_df["lat"].values.astype(float)
     lons = nodes_df["lon"].values.astype(float)
 
     edge_src, edge_dst, edge_attr = [], [], []
 
-    # Vectorised pairwise distance (n × n)
-    lat_mat = np.subtract.outer(lats, lats)   # not used directly, just for orientation
-    # For large n (>5000), limit to subset for memory
-    if n > 5000:
-        print(f"  WARNING: {n} nodes — sampling 5000 for edge computation.")
-        idx = np.random.choice(n, 5000, replace=False)
-        lats_sub, lons_sub = lats[idx], lons[idx]
-    else:
-        idx = np.arange(n)
-        lats_sub, lons_sub = lats, lons
+    lat_i = lats[:, np.newaxis]
+    lon_i = lons[:, np.newaxis]
+    dist_mat = _haversine_km(lat_i, lon_i, lats[np.newaxis, :], lons[np.newaxis, :])
+    np.fill_diagonal(dist_mat, np.inf)
+    close_i, close_j = np.where(dist_mat < MAX_EDGE_DIST_KM)
 
-    n_sub = len(idx)
-    for i in range(n_sub):
-        ii = idx[i]
-        dists = _haversine_km(lats_sub[i], lons_sub[i], lats_sub, lons_sub)
-        for j in range(n_sub):
-            if i == j:
-                continue
-            jj = idx[j]
-            dist = dists[j]
-            if dist > MAX_EDGE_DIST_KM:
-                continue
-            # Displacement vector from node i to node j (approximate Cartesian)
-            dy = (lats[jj] - lats[ii]) * 111320.0
-            dx = (lons[jj] - lons[ii]) * 111320.0 * np.cos(np.radians(lats[ii]))
-            # Current vector at source node ii
-            cu, cv = node_u[ii], node_v[ii]
-            speed = np.sqrt(cu**2 + cv**2)
-            if speed < 1e-9:
-                # No current data → connect all close neighbours
-                edge_src.append(ii)
-                edge_dst.append(jj)
-                edge_attr.append(0.0)
-            else:
-                # Edge only if current is directionally aligned (cos θ ≥ 0)
-                dot = cu * dx + cv * dy
-                disp_mag = np.sqrt(dx**2 + dy**2)
-                if disp_mag > 0 and dot / (speed * disp_mag) >= 0.0:
-                    edge_src.append(ii)
-                    edge_dst.append(jj)
-                    edge_attr.append(float(speed))
+    if len(close_i) > 0:
+        ii_arr = close_i
+        jj_arr = close_j
+
+        # Displacement vectors (Cartesian approximation)
+        dy = (lats[jj_arr] - lats[ii_arr]) * 111320.0
+        dx = (lons[jj_arr] - lons[ii_arr]) * 111320.0 * np.cos(np.radians(lats[ii_arr]))
+
+        # Current vectors at source nodes
+        cu = node_u[ii_arr]
+        cv = node_v[ii_arr]
+        speed = np.sqrt(cu**2 + cv**2)   # (n_pairs,)
+
+        # No-current mask: connect all close neighbours
+        no_current = speed < 1e-9
+
+        # Current mask: directional alignment filter
+        dot = cu * dx + cv * dy
+        disp_mag = np.sqrt(dx**2 + dy**2)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cos_theta = np.where(disp_mag > 0, dot / (speed * disp_mag + 1e-12), 0.0)
+        aligned = cos_theta >= 0.0
+
+        keep = no_current | aligned
+        edge_src = ii_arr[keep].tolist()
+        edge_dst = jj_arr[keep].tolist()
+        edge_attr = np.where(no_current[keep], 0.0, speed[keep]).tolist()
 
     if edge_src:
         edge_index = torch.tensor([edge_src, edge_dst], dtype=torch.long)

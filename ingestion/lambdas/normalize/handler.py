@@ -22,20 +22,18 @@ lambda_client = boto3.client("lambda")
 # ── Source-specific parsers ────────────────────────────────────────────────────
 
 def _parse_argo(raw: bytes, key: str) -> list[dict]:
-    """Raw is JSON from ERDDAP tabledap."""
-    data = json.loads(raw)
-    col_names = data["table"]["columnNames"]
+    """Raw is JSONL already in normalized schema (ingest_argo pre-normalizes)."""
     records = []
-    for row in data["table"]["rows"]:
-        r = dict(zip(col_names, row))
-        records.append({
-            "source": "argo",
-            "timestamp": r.get("time"),
-            "location": {"lat": r.get("latitude"), "lon": r.get("longitude"), "depth_m": r.get("pres")},
-            "measurements": {"temperature_c": r.get("temp"), "salinity_psu": r.get("psal"), "pressure_dbar": r.get("pres")},
-            "quality_flags": {},
-            "metadata": {"raw_key": key},
-        })
+    for line in raw.decode().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        r = json.loads(line)
+        # Ensure metadata field is present
+        r.setdefault("quality_flags", {})
+        r.setdefault("metadata", {})
+        r["metadata"]["raw_key"] = key
+        records.append(r)
     return records
 
 

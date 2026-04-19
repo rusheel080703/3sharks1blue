@@ -136,14 +136,14 @@ class OceanGraphDataset(Dataset):
         """
         Returns:
             snapshots: list of T Data objects (days t..t+T-1)
-            y:         .y from the last snapshot (N, 1), NaN where unlabelled
+            y:         temperature of last snapshot nodes (N_last, 1)
         """
         window_dates = self.samples[idx]
         snapshots = [self._load_graph(d) for d in window_dates]
-        y = snapshots[-1].y  # (N, 1) or None
-        if y is None:
-            n = snapshots[-1].num_nodes
-            y = torch.full((n, 1), float("nan"))
+        last = snapshots[-1]
+        # Use last snapshot's temperature (feature index 0) as the prediction target.
+        # This makes the task: predict temperature at T+6 given the T..T+5 sequence.
+        y = last.x[:, 0:1].clone()  # (N, 1), always valid
         return snapshots, y
 
     def split(self, train_frac=0.8, val_frac=0.1):

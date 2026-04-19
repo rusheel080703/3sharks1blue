@@ -83,29 +83,29 @@ def _save_graph(s3_client, graph: Data, y: int, m: int, d: int, local: bool):
         )
 
 
-def _load_calcofi_parquet(s3_client, y: int, m: int, d: int, local: bool) -> pd.DataFrame:
-    prefix = f"source=calcofi/year={y}/month={m}/day={d}/"
-    if local:
-        import glob
-        files = glob.glob(f"./data/{prefix}**/*.parquet", recursive=True)
-        if not files:
-            return pd.DataFrame()
-        return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
-    else:
-        paginator = s3_client.get_paginator("list_objects_v2")
-        frames = []
-        for page in paginator.paginate(Bucket=FEATURES_BUCKET, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                if obj["Key"].endswith(".parquet"):
-                    resp = s3_client.get_object(Bucket=FEATURES_BUCKET, Key=obj["Key"])
-                    frames.append(pd.read_parquet(io.BytesIO(resp["Body"].read())))
-        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+def _load_sensor_parquet(s3_client, y: int, m: int, d: int, local: bool) -> pd.DataFrame:
+    """Load CCE/Argo parquet for the given date. Falls back to argo prefix."""
+    frames = []
+    for source in ("cce", "argo"):
+        prefix = f"source={source}/year={y}/month={m}/day={d}/"
+        if local:
+            import glob
+            files = glob.glob(f"./data/{prefix}**/*.parquet", recursive=True)
+            frames += [pd.read_parquet(f) for f in files]
+        else:
+            paginator = s3_client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=FEATURES_BUCKET, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    if obj["Key"].endswith(".parquet"):
+                        resp = s3_client.get_object(Bucket=FEATURES_BUCKET, Key=obj["Key"])
+                        frames.append(pd.read_parquet(io.BytesIO(resp["Body"].read())))
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
 def process_day(input_date: date, local: bool = False) -> dict:
     """
-    Attach 72h DO labels to the graph for input_date.
-    Labels are taken from CalCOFI data for input_date + 3 days.
+    Attach 72h temperature labels to the graph for input_date.
+    Labels are taken from Argo/CCE sensor data for input_date + 3 days.
     """
     label_date = input_date + timedelta(days=HORIZON_DAYS)
     y, m, d = input_date.year, input_date.month, input_date.day
@@ -121,104 +121,59 @@ def process_day(input_date: date, local: bool = False) -> dict:
 
     n = graph.num_nodes
     print(f"[build_targets] Graph {input_date}: {n} nodes. "
-          f"Loading CalCOFI labels from {label_date}...")
+          f"Loading sensor labels from {label_date}...")
 
-    # ── Load CalCOFI DO data for label_date ───────────────────────────────────
-    calcofi_df = _load_calcofi_parquet(s3_client, ly, lm, ld, local)
+    # ── Load sensor data for label_date ───────────────────────────────────────
+    sensor_df = _load_sensor_parquet(s3_client, ly, lm, ld, local)
 
-    if calcofi_df.empty:
-        print(f"  No CalCOFI data for {label_date} — initialising y as NaN.")
+    target_col = "temperature_c"
+    if sensor_df.empty or target_col not in sensor_df.columns:
+        print(f"  No sensor data for {label_date} — initialising y as NaN.")
         graph.y = torch.full((n, 1), float("nan"), dtype=torch.float)
         _save_graph(s3_client, graph, y, m, d, local)
         return {"date": str(input_date), "labelled_nodes": 0}
 
-    # Filter to rows with DO readings
-    do_col = "dissolved_oxygen_umol_kg"
-    if do_col not in calcofi_df.columns:
-        print(f"  Column '{do_col}' missing from CalCOFI data.")
+    sensor_df = sensor_df.dropna(subset=["lat", "lon", target_col])
+    if sensor_df.empty:
+        print(f"  No valid temperature readings for {label_date}.")
         graph.y = torch.full((n, 1), float("nan"), dtype=torch.float)
         _save_graph(s3_client, graph, y, m, d, local)
         return {"date": str(input_date), "labelled_nodes": 0}
 
-    calcofi_df = calcofi_df.dropna(subset=["lat", "lon", do_col])
-    if calcofi_df.empty:
-        print(f"  No valid DO readings in CalCOFI for {label_date}.")
-        graph.y = torch.full((n, 1), float("nan"), dtype=torch.float)
-        _save_graph(s3_client, graph, y, m, d, local)
-        return {"date": str(input_date), "labelled_nodes": 0}
+    # ── Vectorised spatial join: nearest sensor reading within MAX_LABEL_DIST_KM ─
+    node_lats = graph.pos[:, 0].numpy()[:, np.newaxis]   # (N, 1)
+    node_lons = graph.pos[:, 1].numpy()[:, np.newaxis]
+    src_lats = sensor_df["lat"].values[np.newaxis, :]    # (1, M)
+    src_lons = sensor_df["lon"].values[np.newaxis, :]
+    src_vals = sensor_df[target_col].values              # (M,)
 
-    # ── Spatial join: assign nearest CalCOFI DO to graph nodes ───────────────
-    node_lats = graph.pos[:, 0].numpy()  # (N,)
-    node_lons = graph.pos[:, 1].numpy()  # (N,)
+    dist_mat = _haversine_km(node_lats, node_lons, src_lats, src_lons)  # (N, M)
+    nearest_idx = np.argmin(dist_mat, axis=1)            # (N,)
+    nearest_dist = dist_mat[np.arange(n), nearest_idx]  # (N,)
 
-    y_labels = np.full(n, float("nan"), dtype=np.float32)
-    label_records = []
-
-    calcofi_lats = calcofi_df["lat"].values
-    calcofi_lons = calcofi_df["lon"].values
-    calcofi_do = calcofi_df[do_col].values
-
-    labelled = 0
-    for i in range(n):
-        dists = _haversine_km(node_lats[i], node_lons[i], calcofi_lats, calcofi_lons)
-        nearest_idx = int(np.argmin(dists))
-        nearest_dist = dists[nearest_idx]
-        if nearest_dist <= MAX_LABEL_DIST_KM:
-            do_val = float(calcofi_do[nearest_idx])
-            y_labels[i] = do_val
-            labelled += 1
-            label_records.append({
-                "node_idx": i,
-                "node_lat": float(node_lats[i]),
-                "node_lon": float(node_lons[i]),
-                "calcofi_lat": float(calcofi_lats[nearest_idx]),
-                "calcofi_lon": float(calcofi_lons[nearest_idx]),
-                "dist_km": float(nearest_dist),
-                "do_umol_kg": do_val,
-                "input_date": str(input_date),
-                "label_date": str(label_date),
-            })
+    y_labels = np.where(nearest_dist <= MAX_LABEL_DIST_KM,
+                        src_vals[nearest_idx], float("nan")).astype(np.float32)
+    labelled = int(np.isfinite(y_labels).sum())
 
     graph.y = torch.tensor(y_labels, dtype=torch.float).unsqueeze(1)  # (N, 1)
     graph.y_date = str(label_date)
     graph.horizon_days = HORIZON_DAYS
+    graph.target_variable = target_col
 
-    print(f"  Labelled {labelled}/{n} nodes with DO values "
+    print(f"  Labelled {labelled}/{n} nodes with {target_col} values "
           f"(max dist {MAX_LABEL_DIST_KM} km, "
-          f"{calcofi_df.shape[0]} CalCOFI readings available).")
+          f"{len(sensor_df)} sensor readings available).")
 
     # ── Save augmented graph ───────────────────────────────────────────────────
     _save_graph(s3_client, graph, y, m, d, local)
     print(f"  Saved augmented graph for {input_date}.")
-
-    # ── Save label inspection parquet ─────────────────────────────────────────
-    if label_records:
-        labels_df = pd.DataFrame(label_records)
-        labels_key = (f"{GRAPHS_PREFIX}/year={y}/month={m}/day={d}/"
-                      f"labels_{input_date}.parquet")
-        buf = io.BytesIO()
-        labels_df.to_parquet(buf, index=False)
-        buf.seek(0)
-        if local:
-            import pathlib
-            local_path = f"./data/{labels_key}"
-            pathlib.Path(local_path).parent.mkdir(parents=True, exist_ok=True)
-            with open(local_path, "wb") as f:
-                f.write(buf.read())
-        else:
-            s3_client.put_object(
-                Bucket=FEATURES_BUCKET,
-                Key=labels_key,
-                Body=buf.read(),
-                ContentType="application/octet-stream",
-            )
 
     return {
         "date": str(input_date),
         "label_date": str(label_date),
         "labelled_nodes": labelled,
         "total_nodes": n,
-        "calcofi_readings": len(calcofi_df),
+        "sensor_readings": len(sensor_df),
     }
 
 

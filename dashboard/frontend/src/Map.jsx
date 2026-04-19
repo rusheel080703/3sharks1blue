@@ -17,15 +17,21 @@ const INITIAL_VIEW = {
   bearing: 0,
 };
 
-// Risk level → colour (RGBA)
-const RISK_COLOR = {
-  HIGH:   [220, 38,  38,  220],   // red
-  MEDIUM: [234, 179, 8,   200],   // amber
-  LOW:    [34,  197, 94,  160],   // green
-};
+// Temperature → colour (RGBA): cold=blue, warm=red
+function tempToColor(temp_c) {
+  // Map 2°C (cold, blue) → 28°C (warm, red)
+  const t = Math.max(0, Math.min(1, (temp_c - 2) / 26));
+  return [
+    Math.round(t * 220 + (1 - t) * 30),
+    Math.round((1 - Math.abs(t - 0.5) * 2) * 120 + 40),
+    Math.round((1 - t) * 220 + t * 30),
+    200,
+  ];
+}
 
 function nodeToColor(props) {
-  return RISK_COLOR[props.risk_level] || RISK_COLOR.LOW;
+  const temp = props.temperature_c ?? props.predicted_do_umol ?? 15;
+  return tempToColor(temp);
 }
 
 export default function OceanMap({
@@ -44,10 +50,9 @@ export default function OceanMap({
         id: "sensor-nodes",
         data: predictions.features,
         getPosition: (f) => f.geometry.coordinates,
-        getRadius: (f) => f.properties.risk_level === "HIGH" ? 28000 : 18000,
+        getRadius: () => 18000,
         getFillColor: (f) => nodeToColor(f.properties),
-        getLineColor: (f) =>
-          f.properties.is_hypoxic ? [255, 255, 255, 200] : [0, 0, 0, 0],
+        getLineColor: () => [0, 0, 0, 0],
         lineWidthMinPixels: 1.5,
         pickable: true,
         radiusMinPixels: 5,
@@ -59,14 +64,10 @@ export default function OceanMap({
               x, y,
               content: `
                 <strong>${p.source?.toUpperCase()} Node ${p.node_id}</strong><br/>
-                DO: ${p.predicted_do_mgl ?? "N/A"} mg/L
-                    (${p.predicted_do_umol?.toFixed(1) ?? "N/A"} μmol/kg)<br/>
-                Temp: ${p.temperature_c?.toFixed(1) ?? "N/A"}°C &nbsp;
-                Sal: ${p.salinity_psu?.toFixed(1) ?? "N/A"} PSU<br/>
-                Risk: <span style="color:${
-                  p.risk_level === "HIGH" ? "#f87171" :
-                  p.risk_level === "MEDIUM" ? "#fbbf24" : "#4ade80"
-                }">${p.risk_level}</span>
+                Temp (now): ${p.temperature_c?.toFixed(2) ?? "N/A"}°C<br/>
+                Temp (pred +7d): ${p.predicted_do_umol?.toFixed(2) ?? "N/A"}°C<br/>
+                Salinity: ${p.salinity_psu?.toFixed(1) ?? "N/A"} PSU<br/>
+                Pressure: ${p.pressure_dbar?.toFixed(0) ?? "N/A"} dbar
               `,
             });
           } else {
@@ -87,19 +88,19 @@ export default function OceanMap({
         ),
         getPosition: (f) => f.geometry.coordinates,
         getWeight: (f) => {
-          const do_val = f.properties.predicted_do_umol;
-          // Invert so low DO = high weight (danger)
-          return do_val < 62.5 ? (62.5 - do_val) / 62.5 : 0;
+          // Weight by predicted temperature — warmer = higher intensity
+          const t = f.properties.predicted_do_umol ?? f.properties.temperature_c ?? 0;
+          return Math.max(0, (t - 2) / 26);
         },
         radiusPixels: 60,
         intensity: 1.2,
         threshold: 0.05,
         colorRange: [
-          [0,   0,   128, 0],    // transparent (safe)
-          [0,   128, 255, 80],
-          [255, 165, 0,   140],
-          [255, 69,  0,   180],
-          [220, 38,  38,  220],  // deep red (critical)
+          [30,  60,  220, 0],    // transparent cold
+          [30,  120, 220, 80],   // cool blue
+          [60,  200, 180, 140],  // teal
+          [220, 160, 30,  180],  // warm amber
+          [220, 38,  38,  220],  // hot red
         ],
         updateTriggers: { getWeight: predictions },
       })
