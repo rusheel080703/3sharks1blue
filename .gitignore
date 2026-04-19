@@ -1,6 +1,9 @@
 # Credentials - never commit
 .claude/settings.json
 
+# Local only
+SETUP.md
+
 # Python
 __pycache__/
 *.py[cod]
