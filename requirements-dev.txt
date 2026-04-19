@@ -1,0 +1,11 @@
+# CDK infrastructure
+aws-cdk-lib==2.173.2
+constructs>=10.0.0,<11.0.0
+
+# Lambda dependencies (also used locally for dev/testing)
+requests==2.32.3
+netCDF4==1.7.1
+numpy==1.26.4
+xarray==2024.2.0
+pandas==2.2.1
+boto3==1.34.69
