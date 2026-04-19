@@ -31,13 +31,22 @@ ingestion/lambdas/*/numpy.libs/
 ingestion/lambdas/*/cftime/
 ingestion/lambdas/normalize/netCDF4*
 
-# Dashboard API Lambda deps (pip install -t .)
+# Dashboard API Lambda deps (pip install -t .) — ignore ALL installed packages
+dashboard/api/*/
 dashboard/api/*.dist-info/
 dashboard/api/*.data/
 dashboard/api/__pycache__/
 dashboard/api/bin/
 dashboard/api/*.so
 dashboard/api/*.dylib
+dashboard/api/*.py[cod]
+dashboard/api/*.pth
+dashboard/api/six.py
+dashboard/api/typing_extensions.py
+dashboard/api/google_auth_httplib2.py
+
+# Frontend build output
+dashboard/frontend/build/
 
 # Node
 node_modules/
