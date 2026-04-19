@@ -1,9 +1,9 @@
 """
-Argo Floats ingestion — IFREMER ERDDAP → Kinesis stream.
+Argo Floats ingestion — IFREMER ERDDAP → S3 raw.
 
 Trigger: EventBridge every 1 hour.
-Fetches profiles updated in the last hour and puts each record onto
-the `ocean-realtime` Kinesis stream.
+Fetches profiles updated in the last hour and stores them as JSONL
+in s3://3sharks1blue-raw/argo/YYYY/MM/DD/.
 """
 import json
 import os
@@ -12,17 +12,15 @@ import requests
 from datetime import datetime, timedelta, timezone
 
 ERDDAP_BASE = "https://erddap.ifremer.fr/erddap/tabledap/ArgoFloats.json"
-STREAM_NAME = os.environ["KINESIS_STREAM_NAME"]
+RAW_BUCKET = os.environ["RAW_BUCKET_NAME"]
 
-kinesis = boto3.client("kinesis")
+s3 = boto3.client("s3")
 
 
 def _erddap_url(since: datetime) -> str:
     ts = since.strftime("%Y-%m-%dT%H:%M:%SZ")
-    # Fetch key profile variables updated since `ts`
     fields = "time,latitude,longitude,pres,temp,psal"
-    constraint = f"&time>={ts}"
-    return f"{ERDDAP_BASE}?{fields}{constraint}&orderBy(%22time%22)"
+    return f"{ERDDAP_BASE}?{fields}&time>={ts}&orderBy(%22time%22)"
 
 
 def handler(event, context):
@@ -36,35 +34,32 @@ def handler(event, context):
     col_names = data["table"]["columnNames"]
     rows = data["table"]["rows"]
 
+    if not rows:
+        print("No new Argo profiles in the last hour.")
+        return {"statusCode": 200, "records": 0}
+
     records = []
     for row in rows:
-        record = dict(zip(col_names, row))
-        payload = {
+        r = dict(zip(col_names, row))
+        records.append({
             "source": "argo",
-            "timestamp": record.get("time"),
+            "timestamp": r.get("time"),
             "location": {
-                "lat": record.get("latitude"),
-                "lon": record.get("longitude"),
-                "depth_m": record.get("pres"),  # pressure in dbar ≈ depth in m
+                "lat": r.get("latitude"),
+                "lon": r.get("longitude"),
+                "depth_m": r.get("pres"),
             },
             "measurements": {
-                "temperature_c": record.get("temp"),
-                "salinity_psu": record.get("psal"),
-                "pressure_dbar": record.get("pres"),
+                "temperature_c": r.get("temp"),
+                "salinity_psu": r.get("psal"),
+                "pressure_dbar": r.get("pres"),
             },
-        }
-        records.append({
-            "Data": json.dumps(payload).encode(),
-            "PartitionKey": str(record.get("latitude", "0")),
         })
 
-    if not records:
-        print("No new Argo profiles in the last hour.")
-        return {"statusCode": 200, "records_pushed": 0}
+    now = datetime.now(timezone.utc)
+    key = f"argo/{now.strftime('%Y/%m/%d')}/argo_{now.strftime('%Y%m%dT%H%M%S')}.jsonl"
+    body = "\n".join(json.dumps(r) for r in records)
 
-    # Kinesis PutRecords accepts up to 500 records per call
-    for i in range(0, len(records), 500):
-        kinesis.put_records(StreamName=STREAM_NAME, Records=records[i:i + 500])
-
-    print(f"Pushed {len(records)} Argo records to Kinesis.")
-    return {"statusCode": 200, "records_pushed": len(records)}
+    s3.put_object(Bucket=RAW_BUCKET, Key=key, Body=body.encode(), ContentType="application/x-ndjson")
+    print(f"Stored {len(records)} Argo records → s3://{RAW_BUCKET}/{key}")
+    return {"statusCode": 200, "records": len(records), "s3_key": key}

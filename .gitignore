@@ -13,6 +13,23 @@ dist/
 .env
 .env.*
 
+# Lambda bundled dependencies (pre-installed via pip install -t)
+ingestion/lambdas/*/bin/
+ingestion/lambdas/*/*.dist-info/
+ingestion/lambdas/*/*.data/
+ingestion/lambdas/*/__pycache__/
+ingestion/lambdas/*/*.so
+ingestion/lambdas/*/certifi/
+ingestion/lambdas/*/charset_normalizer/
+ingestion/lambdas/*/idna/
+ingestion/lambdas/*/urllib3/
+ingestion/lambdas/*/requests/
+ingestion/lambdas/*/netCDF4/
+ingestion/lambdas/*/numpy/
+ingestion/lambdas/*/numpy.libs/
+ingestion/lambdas/*/cftime/
+ingestion/lambdas/normalize/netCDF4*
+
 # Node
 node_modules/
 .npm/
