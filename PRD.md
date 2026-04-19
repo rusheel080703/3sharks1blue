@@ -31,7 +31,7 @@ Oceanic environments are dynamic fluids where changes in one area (e.g., a heat 
 - **Multi-Modal Ingestion:** Build a pipeline capable of ingesting:
     - **NetCDF (Argo/SSH):** High-volume multidimensional arrays.
     - **CSV/API (CCE Mooring):** Real-time telemetry streams.
-- **Sturdy Pipeline (AWS):** Use **AWS Kinesis** for stream processing and **AWS Glue** for schema mapping to ensure the system handles "growing ecosystem needs" as required by the sponsor.
+- **Sturdy Pipeline (AWS):** Use **AWS EventBridge + Lambda** for scheduled stream ingestion and **AWS Glue** for schema mapping to ensure the system handles "growing ecosystem needs" as required by the sponsor.
 - **Spatial Interpolation:** Implement a custom **Kriging or IDW (Inverse Distance Weighting)** algorithm to fill gaps in sparse Argo float data.
 
 ### 4.2 Machine Learning (ML/AI & Impulse Track)
@@ -74,7 +74,7 @@ _These velocities serve as the "edges" in the ML Graph, dictating how informatio
 
 ### 6.1 Success Metrics
 
-1.  **Engineering Quality:** Zero data loss in the Kinesis-to-S3 pipeline.
+1.  **Engineering Quality:** Zero data loss in the Lambda-to-S3 pipeline.
 2.  **Model Performance:** Achieving an $R^2 > 0.85$ on the CalCOFI biological validation set.
 3.  **Demo Impact:** A seamless "Live Trigger" demo where a manual change in simulated mooring data immediately updates the predicted hazard map.
 
