@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
-import OceanMap from "./Map";
+import OceanGlobe from "./Globe";
 import AlertPanel from "./AlertPanel";
 import LineagePanel from "./LineagePanel";
 import { api } from "./api";
@@ -105,11 +105,6 @@ export default function App() {
   const [mapDate, setMapDate] = useState("");
   const [loadingPred, setLoadingPred] = useState(false);
 
-  // Layer toggles
-  const [showHeatmap, setShowHeatmap] = useState(true);
-  const [showCurrents, setShowCurrents] = useState(true);
-  const [showNodes, setShowNodes] = useState(true);
-
   // Simulate form state
   const [simForm, setSimForm] = useState({
     temperature_c: 15.0, salinity_psu: 33.5,
@@ -143,14 +138,10 @@ export default function App() {
 
   useEffect(() => {
     loadPredictions(null);
-    loadSSH(null);
   }, []);
 
   const handleDateSearch = () => {
-    if (mapDate) {
-      loadPredictions(mapDate);
-      loadSSH(mapDate);
-    }
+    if (mapDate) loadPredictions(mapDate);
   };
 
   const handleSimulate = async () => {
@@ -223,12 +214,6 @@ export default function App() {
                   </div>
                 </>
               )}
-
-              {/* Layer toggles */}
-              <div style={css.sectionTitle}>Map Layers</div>
-              <Toggle label="Risk Heatmap" value={showHeatmap} onChange={setShowHeatmap} />
-              <Toggle label="Current Vectors" value={showCurrents} onChange={setShowCurrents} />
-              <Toggle label="Sensor Nodes" value={showNodes} onChange={setShowNodes} />
 
               {/* Selected node detail */}
               {selectedNode && (
@@ -333,14 +318,10 @@ export default function App() {
           )}
         </aside>
 
-        {/* ── Map ────────────────────────────────────────────────────────────── */}
+        {/* ── Globe ──────────────────────────────────────────────────────────── */}
         <div style={css.mapArea}>
-          <OceanMap
+          <OceanGlobe
             predictions={predictions}
-            sshData={sshData}
-            showHeatmap={showHeatmap}
-            showCurrents={showCurrents}
-            showNodes={showNodes}
             onNodeClick={setSelectedNode}
           />
           {loadingPred && (
